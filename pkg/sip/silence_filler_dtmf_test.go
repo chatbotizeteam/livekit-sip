@@ -16,6 +16,7 @@ package sip
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -53,6 +54,7 @@ type dtmfCall struct {
 	samples    []int
 	failWrites bool
 	frames     atomic.Uint64
+	onEvent    func(elapsedMs int) // called after every event update of key
 }
 
 func newDTMFCall(t *testing.T, clockRate, pcmRate int, startTS uint32) *dtmfCall {
@@ -141,6 +143,9 @@ func (c *dtmfCall) key(durMs, everyMs int) {
 		c.tick(everyMs)
 		elapsed += everyMs
 		require.NoError(c.t, c.sendEvent(start, elapsed, false, elapsed == everyMs))
+		if c.onEvent != nil {
+			c.onEvent(elapsed)
+		}
 	}
 	c.tick(durMs - elapsed)
 	for range 3 {
@@ -290,6 +295,75 @@ func TestSilenceFillerDTMFPhoneKeepsSendingAudio(t *testing.T) {
 	}
 }
 
+func TestSilenceFillerDTMFPhoneKeepsSendingLateAudio(t *testing.T) {
+	// The phone keeps sending audio during the key press, and its audio reaches us later than its events.
+	for _, lateMs := range []int{20, 60, 100, 200} {
+		c := newDTMFCall(t, 8000, 8000, 10000)
+		c.audio(20)
+		start := c.ts + c.units(lateMs)
+		for ms := 0; ms < 800; ms++ {
+			if ms%20 == 0 {
+				c.sendAudio()
+			}
+			if ms > 0 && ms%50 == 0 && ms <= 400 {
+				require.NoError(t, c.sendEvent(start, ms, ms == 400, ms == 50))
+			}
+			c.tick(1)
+		}
+		c.requireTimeline(60, 0)
+	}
+}
+
+func TestSilenceFillerDTMFLateAudioDuringTheKey(t *testing.T) {
+	for _, atMs := range []int{100, 300} {
+		t.Run(fmt.Sprintf("duplicate of the last audio packet after %d ms", atMs), func(t *testing.T) {
+			c := newDTMFCall(t, 8000, 8000, 10000)
+			c.audio(10)
+			last := &rtp.Header{Version: 2, SequenceNumber: c.seq - 1, Timestamp: c.ts - c.tsPerFrame, SSRC: c.ssrc}
+			c.onEvent = func(elapsed int) {
+				if elapsed == atMs {
+					require.NoError(t, c.f.HandleRTP(last, make([]byte, 160)))
+				}
+			}
+			c.key(400, 50)
+			c.onEvent = nil
+			c.audio(10)
+			// The duplicate is decoded, as without a key press, but the key is filled once.
+			c.requireTimeline(21, 20)
+		})
+	}
+	t.Run("last audio packet reordered behind the events by 120 ms", func(t *testing.T) {
+		c := newDTMFCall(t, 8000, 8000, 10000)
+		c.audio(9)
+		late := &rtp.Header{Version: 2, SequenceNumber: c.seq, Timestamp: c.ts, SSRC: c.ssrc}
+		c.seq++
+		c.ts += c.tsPerFrame
+		c.tick(20)
+		c.onEvent = func(elapsed int) {
+			if elapsed == 100 {
+				require.NoError(t, c.f.HandleRTP(late, make([]byte, 160)))
+			}
+		}
+		c.key(400, 50)
+		c.onEvent = nil
+		c.audio(10)
+		// Its frame was already filled with silence when it came: decoded on top of it, and nothing filled twice.
+		c.requireTimeline(20, 21)
+	})
+	t.Run("audio timestamp reset during the key", func(t *testing.T) {
+		c := newDTMFCall(t, 8000, 8000, 8000*600)
+		c.audio(20)
+		c.key(200, 50)
+		c.ts -= 8000 * 300 // 5 minutes back
+		c.audio(20)
+		keySilence := c.silence()
+		// The gap is closed, not kept open for audio that only looks late, so silence suppression works after it.
+		c.pause(100)
+		c.audio(5)
+		require.Equal(t, keySilence+5, c.silence())
+	})
+}
+
 func TestSilenceFillerDTMFAudioAroundTheFirstEvent(t *testing.T) {
 	// The last audio frame arrives after the first event packet; the phone then sends only events for 800 ms.
 	c := newDTMFCall(t, 8000, 8000, 10000)
@@ -387,6 +461,17 @@ func TestSilenceFillerDTMFEdgeCases(t *testing.T) {
 		require.NoError(t, c.sendEvent(c.ts, 3000, false, true))
 		// 60 ms since the last audio packet: at most 2 frames, not the 150 the event claims.
 		require.LessOrEqual(t, c.silence(), 2)
+	})
+	t.Run("burst of keys claiming more time than has passed", func(t *testing.T) {
+		c := newDTMFCall(t, 8000, 8000, 10000)
+		c.audio(20)
+		start := c.ts
+		for i := range 20 {
+			c.tick(20)
+			require.NoError(t, c.sendEvent(start+uint32(i)*(c.units(5000)+c.tsPerFrame), 5000, false, true))
+		}
+		// 420 ms since the last audio packet: at most 19 frames, not the 95 s the events claim.
+		require.LessOrEqual(t, c.silence(), 19)
 	})
 	t.Run("failed silence write is reported", func(t *testing.T) {
 		c := newDTMFCall(t, 8000, 8000, 10000)

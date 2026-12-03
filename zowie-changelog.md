@@ -23,7 +23,7 @@ Patch: a fix.
 
 ### Keep the caller's track on time through DTMF key presses (AG-1515)
 
-- **PR:** (`fix/AG-1515/dtmf-silence-fill` → `zowie-custom`)
+- **PR:** [#3](https://github.com/chatbotizeteam/livekit-sip/pull/3) (`fix/AG-1515/dtmf-silence-fill` → `zowie-custom`)
 - **Files:** `pkg/sip/silence_filler.go`, `pkg/sip/media_port.go`, `pkg/sip/silence_filler_dtmf_test.go` (new),
   `pkg/sip/media_port_dtmf_test.go` (new)
 - **What:** a phone that sends a key press as RFC 4733 events sends no audio for its duration, in the same RTP
@@ -35,11 +35,16 @@ Patch: a fix.
   channel is also silent from the last key to the end of the recording; that starts at a key press too, but its
   mechanism is not confirmed, so whether this release removes it is to be measured after the deploy.
   - The DTMF handler now passes every event packet to the filler first. The time an event covers is filled with
-    silence while the key is down, paced by the clock and one frame behind it, and the rest when audio resumes,
-    so the track keeps the wall clock without a burst of frames. Gaps before and after an event, with neither
-    audio nor events, are silence suppression and keep its 25-frame limit.
-  - Nothing is added for a phone that keeps sending audio during the key press, or for events in another SSRC
-    than the audio (the audio sequence numbers have no gap then).
+    silence while the key is down, paced by the clock and two frames (40 ms) behind it, and the rest when audio
+    resumes, so the track keeps the wall clock without a burst of frames. Gaps before and after an event, with
+    neither audio nor events, are silence suppression and keep its 25-frame limit.
+  - While the key is down, nothing is written ahead of the clock, whatever durations the events claim.
+  - Audio for time already filled with silence (a duplicate, a packet reordered behind the events) is decoded as
+    before, but the time is not filled a second time.
+  - Nothing is added for a phone that keeps sending audio during the key press, unless its audio stops for more
+    than 40 ms: the filler cannot tell that from a phone that sends no audio, so each further 20 ms of the stop
+    is one frame on top of the audio when it comes. Nothing is added for events in another SSRC than the audio
+    (the audio sequence numbers have no gap then).
   - The digit is handled even when writing the silence fails.
   - New `call statistics` field `dtmf_silence_frames`: silence frames written for DTMF events.
 - **Not covered:** events in their own SSRC with a key press longer than 500 ms (no such stream seen), and

@@ -40,18 +40,18 @@ const (
 //
 // It also keeps the audio timeline through DTMF key presses sent as RFC 4733 events, see HandleEvent.
 type silenceFiller struct {
-	maxGapSize            int
-	encodedSink           rtp.Handler
-	pcmSink               msdk.PCM16Writer
-	rtpSamplesPerFrame    int // For gap detection (based on RTP clock rate)
-	pcmSamplesPerFrame    int // For silence generation (based on PCM output rate)
-	log                   logger.Logger
-	lastTS                atomic.Uint64
-	lastSeq               atomic.Uint64
-	packets               atomic.Uint64
-	gapCount              atomic.Uint64
-	gapSizeSum            atomic.Uint64
-	lastPrintTime         time.Time
+	maxGapSize         int
+	encodedSink        rtp.Handler
+	pcmSink            msdk.PCM16Writer
+	rtpSamplesPerFrame int // For gap detection (based on RTP clock rate)
+	pcmSamplesPerFrame int // For silence generation (based on PCM output rate)
+	log                logger.Logger
+	lastTS             atomic.Uint64
+	lastSeq            atomic.Uint64
+	packets            atomic.Uint64
+	gapCount           atomic.Uint64
+	gapSizeSum         atomic.Uint64
+	lastPrintTime      time.Time
 
 	now         func() time.Time
 	eventFrames *atomic.Uint64 // silence frames written for DTMF events and the gaps around them; may be nil
@@ -66,14 +66,13 @@ type silenceFiller struct {
 
 // eventGap is the audio timeline while DTMF events replace audio. Timestamps are in RTP clock units.
 type eventGap struct {
-	active     bool
-	ssrc       uint32
-	audioTS    uint32 // timestamp right after the last audio frame, reached at lastAudioAt
-	fillTS     uint32 // timestamp of the first frame not written yet
-	seen       bool   // an event was decoded in this gap
-	eventStart uint32 // start of the latest event
-	eventEnd   uint32 // end of the latest event (start plus duration)
-	filled     int    // frames written during this gap
+	active   bool
+	ssrc     uint32
+	audioTS  uint32 // timestamp right after the last audio frame, reached at lastAudioAt
+	fillTS   uint32 // timestamp of the first frame not written yet
+	seen     bool   // an event was decoded in this gap
+	eventEnd uint32 // end of the latest event (start plus duration)
+	filled   int    // frames written during this gap
 }
 
 type SilenceSuppressionOption func(*silenceFiller)
@@ -177,6 +176,15 @@ func (h *silenceFiller) HandleRTP(header *rtp.Header, payload []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if h.lateForEventGap(header) {
+		// Silence already covers this packet's time. It goes to the decoder as before, but the gap stays open and
+		// the timeline does not move back; only the pacing follows the audio when it moves on.
+		if next := header.Timestamp + uint32(h.rtpSamplesPerFrame); tsAfter(next, h.ev.audioTS) {
+			h.ev.audioTS, h.lastAudioAt = next, h.now()
+		}
+		return h.encodedSink.HandleRTP(header, payload)
+	}
+
 	isSilenceSupression, missingFrameCount := h.isSilenceSuppression(header)
 	h.audioSSRC = header.SSRC
 	h.lastAudioAt = h.now()
@@ -226,12 +234,16 @@ func (h *silenceFiller) HandleRTP(header *rtp.Header, payload []byte) error {
 // caller's track in the room advances by the frames written to it, not by the clock, so every missing frame would
 // move the rest of the caller's audio earlier in recordings.
 //
-// The time an event covers is filled with silence while the key is down, never further than the time that has
-// passed since the last audio packet and eventFillLag frames behind it, so that listeners do not get a burst of
-// frames before the caller's next words; the rest is filled when audio resumes. A phone that keeps sending audio
-// during the key press gets nothing added: every audio packet closes the gap, and the next event starts before it. Gaps before and after an event, with neither audio nor events, are
-// silence suppression and get its limit. Events from another SSRC than the audio are left alone: the audio
-// sequence numbers have no gap then, and HandleRTP fills it as silence suppression.
+// The time an event covers is filled with silence while the key is down, so that listeners do not get a burst of
+// frames before the caller's next words; the rest is filled when audio resumes. Gaps before and after an event,
+// with neither audio nor events, are silence suppression and get its limit. Nothing is written while the key is
+// down further than the time that has passed since the last audio packet, less eventFillLag frames, whatever the
+// events say, so a phone that keeps sending audio during the key press gets nothing added, unless its audio stops
+// for longer than that: the filler cannot tell it from a phone that sends no audio, and the late audio then comes
+// on top of the silence. Audio for time already filled, such as a duplicate or a packet reordered behind the
+// events, goes to the decoder but neither closes the gap nor moves it back, so the time is not filled twice.
+// Events from another SSRC than the audio are left alone: the audio sequence numbers have no gap then, and
+// HandleRTP fills it as silence suppression.
 func (h *silenceFiller) HandleEvent(header *rtp.Header, payload []byte) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -242,35 +254,48 @@ func (h *silenceFiller) HandleEvent(header *rtp.Header, payload []byte) error {
 	e := &h.ev
 	if !e.active {
 		fillTS := uint32(h.lastTS.Load()) + uint32(h.rtpSamplesPerFrame)
-		*e = eventGap{active: true, ssrc: header.SSRC, audioTS: fillTS, fillTS: fillTS, eventStart: fillTS, eventEnd: fillTS}
+		*e = eventGap{active: true, ssrc: header.SSRC, audioTS: fillTS, fillTS: fillTS, eventEnd: fillTS}
 	}
 	ev, err := dtmf.Decode(payload)
 	if err != nil {
 		return nil // nothing to pace by; the gap is filled as silence suppression when audio resumes
+	}
+	byClock := e.audioTS + h.clockUnitsSince(h.lastAudioAt) - uint32(eventFillLag*h.rtpSamplesPerFrame)
+	notAhead := func(ts uint32) uint32 {
+		if tsAfter(ts, byClock) {
+			return byClock
+		}
+		return ts
 	}
 	start := header.Timestamp
 	end := start + uint32(ev.Dur)
 	if !e.seen || tsAfter(start, e.eventEnd) {
 		// The first event of the gap, or the next key: finish the previous event and fill the time in between.
 		if e.seen {
-			if err := h.fillTo(e.eventEnd, maxEventFillFrames); err != nil {
+			if err := h.fillTo(notAhead(e.eventEnd), maxEventFillFrames); err != nil {
 				return err
 			}
 		}
-		if err := h.fillTo(start, h.maxGapSize); err != nil {
+		if err := h.fillTo(notAhead(start), h.maxGapSize); err != nil {
 			return err
 		}
-		e.seen, e.eventStart = true, start
+		e.seen = true
 	}
 	if tsAfter(end, e.eventEnd) {
 		e.eventEnd = end
 	}
-	// Never ahead of the time that has really passed since the last audio packet, whatever the event says.
-	target := e.eventEnd
-	if byClock := e.audioTS + h.clockUnitsSince(h.lastAudioAt); tsAfter(target, byClock) {
-		target = byClock
+	return h.fillTo(notAhead(e.eventEnd), maxEventFillFrames)
+}
+
+// lateForEventGap reports whether an audio packet is for time the open DTMF gap has already filled with silence.
+// A packet more than maxEventFillFrames behind is taken for a timestamp reset and closes the gap as usual.
+func (h *silenceFiller) lateForEventGap(header *rtp.Header) bool {
+	e := &h.ev
+	if !e.active || header.SSRC != e.ssrc {
+		return false
 	}
-	return h.fillTo(target-uint32(eventFillLag*h.rtpSamplesPerFrame), maxEventFillFrames)
+	behind := e.fillTS - header.Timestamp
+	return behind > 0 && behind <= uint32(maxEventFillFrames*h.rtpSamplesPerFrame)
 }
 
 // resumeAfterEvents fills the rest of the gap when the first audio packet after DTMF events arrives.
